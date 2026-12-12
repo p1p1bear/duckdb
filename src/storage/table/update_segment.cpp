@@ -1,5 +1,6 @@
 #include "duckdb/storage/table/update_segment.hpp"
 
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/printer.hpp"
 #include "duckdb/storage/table/column_data.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
@@ -481,21 +482,20 @@ void UpdateSegment::CompactStringHeapIfNeeded(UpdateInfo &root_info, idx_t vecto
 //===--------------------------------------------------------------------===//
 // Fetch Committed
 //===--------------------------------------------------------------------===//
-static void FetchCommittedValidity(UpdateInfo &info, Vector &result) {
-	auto &result_mask = FlatVector::ValidityMutable(result);
-	MergeValidityInfo(info, result_mask);
-}
-
-template <class T>
+template <class T, class RESULT = UpdateDataResult<T>>
 static void TemplatedFetchCommitted(UpdateInfo &info, Vector &result) {
-	auto result_data = FlatVector::GetDataMutable<T>(result);
-	MergeUpdateInfo<T>(info, result_data);
+	RESULT values(result);
+	if (info.value_mask_offset == 0) {
+		values.Apply(info);
+	} else {
+		ApplyUpdateInfo<T>(info, ValidityMask(), values);
+	}
 }
 
 static UpdateSegment::fetch_committed_function_t GetFetchCommittedFunction(PhysicalType type) {
 	switch (type) {
 	case PhysicalType::BIT:
-		return FetchCommittedValidity;
+		return TemplatedFetchCommitted<bool, UpdateValidityResult>;
 	case PhysicalType::BOOL:
 	case PhysicalType::INT8:
 		return TemplatedFetchCommitted<int8_t>;
@@ -530,7 +530,8 @@ static UpdateSegment::fetch_committed_function_t GetFetchCommittedFunction(Physi
 	}
 }
 
-void UpdateSegment::FetchCommitted(idx_t vector_index, Vector &result) {
+void UpdateSegment::FetchUpdateForWAL(const UpdateInfo &update, Vector &result) {
+	auto vector_index = update.vector_index;
 	auto lock_handle = lock.GetSharedLock();
 	auto node = GetUpdateNode(*lock_handle, vector_index);
 	if (!node.IsSet()) {
@@ -539,7 +540,23 @@ void UpdateSegment::FetchCommitted(idx_t vector_index, Vector &result) {
 	// FIXME: normalify if this is not the case... need to pass in count?
 	D_ASSERT(result.GetVectorType() == VectorType::FLAT_VECTOR);
 	auto pin = node.Pin();
-	fetch_committed_function(UpdateInfo::Get(pin), result);
+	auto &root_info = UpdateInfo::Get(pin);
+	fetch_committed_function(root_info, result);
+	// A replayed ALTER can read these values. Undo this transaction's updates on later table versions.
+	if (update.table->HasParent()) {
+		auto next = root_info.next;
+		while (next.IsSet()) {
+			auto later_pin = next.Pin();
+			auto &later = UpdateInfo::Get(later_pin);
+			if (RefersToSameObject(later, update)) {
+				break;
+			}
+			if (later.version_number == update.version_number) {
+				fetch_committed_function(later, result);
+			}
+			next = later.next;
+		}
+	}
 	AddStringHeapReference(*lock_handle, vector_index, result);
 }
 
@@ -925,12 +942,13 @@ void UpdateSegment::CleanupUpdate(UpdateInfo &info) {
 //===--------------------------------------------------------------------===//
 // Find the update of the transaction
 //===--------------------------------------------------------------------===//
-//! The transaction's own update of the vector, if any (conflicts are detected in the version info)
-static UndoBufferReference GetTransactionUpdate(UndoBufferPointer next_ptr, TransactionData transaction) {
+//! Keep updates on either side of an ALTER in separate entries so the WAL preserves their order.
+static UndoBufferReference GetTransactionUpdate(UndoBufferPointer next_ptr, TransactionData transaction,
+                                                const DuckTableEntry &table_entry) {
 	while (next_ptr.IsSet()) {
 		auto pin = next_ptr.Pin();
 		auto &info = UpdateInfo::Get(pin);
-		if (info.version_number == transaction.GetTransactionId()) {
+		if (info.version_number == transaction.GetTransactionId() && info.table == &table_entry) {
 			return pin;
 		}
 		next_ptr = info.next;
@@ -1660,7 +1678,7 @@ void UpdateSegment::Update(TransactionData transaction, DuckTableEntry &table_en
 	}
 	if (transaction.transaction) {
 		// search for the update info that belongs to this transaction
-		auto node_ref = GetTransactionUpdate(root_info.next, transaction);
+		auto node_ref = GetTransactionUpdate(root_info.next, transaction, table_entry);
 		optional_ptr<UpdateInfo> node;
 		if (node_ref.IsSet()) {
 			node = &UpdateInfo::Get(node_ref);

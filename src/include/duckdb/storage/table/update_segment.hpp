@@ -39,7 +39,7 @@ public:
 	bool HasUpdates(idx_t start_row_idx, idx_t end_row_idx);
 
 	void FetchUpdates(TransactionData transaction, idx_t vector_index, Vector &result);
-	void FetchCommitted(idx_t vector_index, Vector &result);
+	void FetchUpdateForWAL(const UpdateInfo &update, Vector &result);
 	void FetchCommittedRange(idx_t start_row, idx_t count, Vector &result);
 	void Update(TransactionData transaction, DuckTableEntry &table_entry, idx_t column_index, Vector &update,
 	            row_t *ids, idx_t count, const Vector &base_data, idx_t row_group_start);

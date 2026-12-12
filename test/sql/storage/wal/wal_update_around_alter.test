@@ -1,0 +1,96 @@
+# name: test/sql/storage/wal/wal_update_around_alter.test
+# description: WAL replay sees the values an ALTER TYPE USING read between two updates
+# group: [wal]
+
+require skip_reload
+
+load {TEST_DIR}/wal_update_around_alter.db
+
+statement ok
+SET checkpoint_on_shutdown = false;
+
+statement ok
+SET wal_autocheckpoint = '1TB';
+
+statement ok
+CREATE TABLE t(id INTEGER, v VARCHAR, b INTEGER, c INTEGER);
+
+statement ok
+INSERT INTO t VALUES (1, 'first', 10, 11), (2, 'second', 20, 21);
+
+statement ok
+CHECKPOINT;
+
+statement ok reader
+BEGIN;
+
+query ITII reader
+SELECT * FROM t ORDER BY id;
+----
+1	first	10	11
+2	second	20	21
+
+statement ok
+BEGIN;
+
+statement ok
+UPDATE t SET v = 'before the first alter' WHERE id = 2;
+
+statement ok
+ALTER TABLE t ALTER b TYPE VARCHAR USING v;
+
+statement ok
+UPDATE t SET v = NULL WHERE id = 2;
+
+statement ok
+ALTER TABLE t ALTER c TYPE BOOLEAN USING v IS NULL;
+
+statement ok
+UPDATE t SET v = 'after the second alter';
+
+statement ok
+COMMIT;
+
+query ITII reader
+SELECT * FROM t ORDER BY id;
+----
+1	first	10	11
+2	second	20	21
+
+statement ok reader
+COMMIT;
+
+query ITTI
+SELECT * FROM t ORDER BY id;
+----
+1	after the second alter	first	false
+2	after the second alter	before the first alter	true
+
+restart
+
+query ITTI
+SELECT * FROM t ORDER BY id;
+----
+1	after the second alter	first	false
+2	after the second alter	before the first alter	true
+
+statement ok
+BEGIN;
+
+statement ok
+UPDATE t SET id = id + 10;
+
+statement ok
+ALTER TABLE t ALTER b TYPE BIGINT USING id;
+
+statement ok
+UPDATE t SET id = id + 10;
+
+statement ok
+ROLLBACK;
+
+query ITTI
+SELECT * FROM t ORDER BY id;
+----
+1	after the second alter	first	false
+2	after the second alter	before the first alter	true

@@ -228,8 +228,7 @@ void WALWriteState::WriteUpdate(UpdateInfo &info) {
 	update_chunk = make_uniq<DataChunk>();
 	update_chunk->Initialize(Allocator::DefaultAllocator(), update_types);
 
-	// fetch the updated values from the base segment
-	info.segment->FetchCommitted(info.vector_index, update_chunk->data[0]);
+	info.segment->FetchUpdateForWAL(info, update_chunk->data[0]);
 
 	// write the row ids into the chunk
 	auto row_ids = FlatVector::GetDataMutable<row_t>(update_chunk->data[1]);
